@@ -17,7 +17,7 @@ Kuhn Poker is small enough to enumerate every possible deal, but still contains 
 ## Run
 
 ```bash
-python kuhn_poker_clean.py
+python kuhn_poker.py
 ```
 
 The script trains for 10,000 iterations. Enter `n` when prompted to skip interactive play, or `y` to play against the learned policy. Optional plotting: `pip install matplotlib`.
@@ -31,7 +31,7 @@ The script trains for 10,000 iterations. Enter `n` when prompted to skip interac
 | Theoretical value | −0.055556 |
 | Exploitability at iteration 10,000 | 0.002318 chips/hand |
 
-![Training exploitability](results/convergence.png)
+![Training exploitability](convergence.png)
 
 The value is close to the analytical solution; the remaining exploitability shows that the learned policy is still approximate. The CSV exports contain action probabilities and training checkpoints.
 
@@ -39,12 +39,11 @@ The value is close to the analytical solution; the remaining exploitability show
 
 This is a tiny zero-sum game, not a general poker engine. Extend the same idea to a larger game such as Leduc Poker and compare full-tree CFR with sampling-based variants.
 
-## Requirements and files
+## Files
 
 Python 3.9+; the solver uses the standard library. Matplotlib is optional for plotting.
 
-- `kuhn_poker_clean.py` — original project implementation.
-- `requirements.txt` — dependency notes.
-- `results/` — outputs from the example run, including [terminal output](results/example_run.txt).
+- `kuhn_poker.py`: the full implementation.
+- `strategy.csv`, `training.csv`, `convergence.png`: the learned strategy and training record.
 
-The example was rerun using the bundled source. This is a research/educational project; it is not a production system.
+This is a research and learning project, not a production system.
