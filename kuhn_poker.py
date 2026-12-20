@@ -52,7 +52,13 @@ class DecisionNode:
 
 
 class PokerSolver:
-    def __init__(self):
+    """Full-tree CFR. variant='cfr+' floors regrets at zero and weights the
+    average strategy by iteration number (Tammelin, 2014)."""
+
+    def __init__(self, variant='cfr'):
+        if variant not in ('cfr', 'cfr+'):
+            raise ValueError("variant must be 'cfr' or 'cfr+'")
+        self.variant = variant
         self.nodes = {}
         for card in CARDS:
             for history in DECISION_POINTS:
@@ -102,27 +108,39 @@ class PokerSolver:
 
         return expected
 
-    def train(self, iterations=10000):
+    def train(self, iterations=10000, report_every=500, verbose=True):
         results = []
 
         for iteration in range(1, iterations + 1):
-            regret_updates = {key: [0.0, 0.0] for key in self.nodes}
-            strategy_updates = {key: [0.0, 0.0] for key in self.nodes}
+            # CFR updates both players at once. CFR+ alternates: player 1's
+            # regrets change before player 2's are computed, which is part of
+            # why it converges faster.
+            groups = ((0, 1),) if self.variant == 'cfr' else ((0,), (1,))
+            weight = iteration if self.variant == 'cfr+' else 1
+            for players in groups:
+                regret_updates = {key: [0.0, 0.0] for key in self.nodes}
+                strategy_updates = {key: [0.0, 0.0] for key in self.nodes}
 
-            # Kuhn Poker only has six possible deals, so check all of them.
-            for cards in ALL_DEALS:
-                self.cfr(cards, '', 1.0, 1.0, regret_updates, strategy_updates)
+                # Kuhn Poker only has six possible deals, so check all of them.
+                for cards in ALL_DEALS:
+                    self.cfr(cards, '', 1.0, 1.0, regret_updates, strategy_updates)
 
-            for key, node in self.nodes.items():
-                for i in range(2):
-                    node.regrets[i] += regret_updates[key][i]
-                    node.strategy_total[i] += strategy_updates[key][i]
+                for key, node in self.nodes.items():
+                    if len(key[1]) % 2 not in players:
+                        continue
+                    for i in range(2):
+                        node.regrets[i] += regret_updates[key][i]
+                        if self.variant == 'cfr+':
+                            node.regrets[i] = max(0.0, node.regrets[i])
+                        node.strategy_total[i] += weight * strategy_updates[key][i]
 
-            if iteration == 1 or iteration % 500 == 0 or iteration == iterations:
+            early = iteration in (1, 2, 5, 10, 20, 50, 100, 200)
+            if early or iteration % report_every == 0 or iteration == iterations:
                 value, exploitability = evaluate(self.get_policy())
                 results.append((iteration, value, exploitability))
-                print(f'Iteration {iteration:5d} | EV {value:+.6f} | '
-                      f'Exploitability {exploitability:.6f}')
+                if verbose:
+                    print(f'{self.variant:4} iteration {iteration:6d} | EV {value:+.6f} | '
+                          f'Exploitability {exploitability:.6f}')
 
         return results
 
@@ -175,6 +193,26 @@ def evaluate(policy):
     return game_value, exploitability
 
 
+def equilibrium_alpha(policy):
+    """Kuhn has a one-parameter family of equilibria (Kuhn, 1950).
+
+    Player 1 bets the Jack with chance alpha in [0, 1/3], bets the King with
+    3*alpha, and calls a bet with the Queen with alpha + 1/3. Every other
+    choice is fixed. Return the alpha implied by the Jack, and the largest gap
+    between the policy and the equilibrium with that alpha.
+    """
+    J, Q, K = CARDS
+    alpha = policy[(J, '')][1]
+    target = {
+        (J, ''): alpha, (Q, ''): 0.0, (K, ''): 3 * alpha,      # P1 bets
+        (J, 'cb'): 0.0, (Q, 'cb'): alpha + 1 / 3, (K, 'cb'): 1.0,  # P1 calls
+        (J, 'c'): 1 / 3, (Q, 'c'): 0.0, (K, 'c'): 1.0,         # P2 bets after a check
+        (J, 'b'): 0.0, (Q, 'b'): 1 / 3, (K, 'b'): 1.0,         # P2 calls a bet
+    }
+    gap = max(abs(policy[key][1] - value) for key, value in target.items())
+    return alpha, gap
+
+
 def play_against_ai(policy):
     balance = 0
     hand_number = 0
@@ -222,7 +260,7 @@ def play_against_ai(policy):
             break
 
 
-def save_results(policy, results):
+def save_results(policy, results, comparison):
     with open('strategy.csv', 'w', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
         writer.writerow(['card', 'history', 'action', 'probability'])
@@ -234,8 +272,9 @@ def save_results(policy, results):
 
     with open('training.csv', 'w', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
-        writer.writerow(['iteration', 'expected_value', 'exploitability'])
-        writer.writerows(results)
+        writer.writerow(['variant', 'iteration', 'expected_value', 'exploitability'])
+        for variant, rows in comparison.items():
+            writer.writerows((variant,) + tuple(row) for row in rows)
 
     try:
         import matplotlib.pyplot as plt
@@ -243,10 +282,11 @@ def save_results(policy, results):
         print('Install matplotlib if you want to save the training graph.')
         return
 
-    iterations = [row[0] for row in results]
-    exploitability = [row[2] for row in results]
-    plt.plot(iterations, exploitability)
+    for variant, rows in comparison.items():
+        plt.plot([r[0] for r in rows], [r[2] for r in rows], label=variant.upper())
     plt.xscale('log')
+    plt.yscale('log')
+    plt.legend()
     plt.xlabel('Training iterations')
     plt.ylabel('Exploitability (chips per hand)')
     plt.title('Kuhn Poker CFR Training')
@@ -257,22 +297,40 @@ def save_results(policy, results):
 
 
 def main():
-    solver = PokerSolver()
-    results = solver.train(10000)
-    policy = solver.get_policy()
-    save_results(policy, results)
+    import argparse
+    parser = argparse.ArgumentParser(description='Solve Kuhn poker with CFR and CFR+.')
+    parser.add_argument('--iterations', type=int, default=10000)
+    parser.add_argument('--play', action='store_true', help='play against the CFR+ strategy')
+    parser.add_argument('--no-save', action='store_true', help='do not write CSV and PNG files')
+    args = parser.parse_args()
+    if args.iterations < 1:
+        parser.error('--iterations must be positive')
 
-    print('\nTheoretical game value:', -1 / 18)
-    print('\nLearned strategy:')
+    comparison, policies = {}, {}
+    for variant in ('cfr', 'cfr+'):
+        solver = PokerSolver(variant)
+        comparison[variant] = solver.train(args.iterations, report_every=max(1, args.iterations // 20),
+                                           verbose=False)
+        policies[variant] = solver.get_policy()
 
+    print(f"{'Variant':8} {'Iterations':>10} {'P1 value':>10} {'Exploitability':>15} {'alpha':>7} {'Gap':>9}")
+    for variant, rows in comparison.items():
+        iteration, value, exploitability = rows[-1]
+        alpha, gap = equilibrium_alpha(policies[variant])
+        print(f'{variant.upper():8} {iteration:10d} {value:+10.6f} {exploitability:15.7f} {alpha:7.4f} {gap:9.5f}')
+    print(f"{'Theory':8} {'':10} {-1 / 18:+10.6f} {0:15.7f} {'0-1/3':>7}")
+
+    policy = policies['cfr+']
+    if not args.no_save:
+        save_results(policy, comparison['cfr+'], comparison)
+
+    print('\nCFR+ strategy (chance of the second action):')
     for (card, history), probabilities in policy.items():
         moves = legal_actions(history)
-        descriptions = []
-        for action, probability in zip(moves, probabilities):
-            descriptions.append(f'{ACTION_NAMES[action]}: {probability:.1%}')
+        descriptions = [f'{ACTION_NAMES[a]}: {p:.1%}' for a, p in zip(moves, probabilities)]
         print(CARD_NAMES[card], history or 'start', ', '.join(descriptions))
 
-    if input('\nPlay against AI? (y/n): ').strip().lower() == 'y':
+    if args.play:
         play_against_ai(policy)
 
 
